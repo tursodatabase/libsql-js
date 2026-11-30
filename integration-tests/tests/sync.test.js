@@ -801,6 +801,16 @@ test.serial("Database.batch() rejects non-array argument", async (t) => {
   t.throws(() => db.batch("SELECT 1"), { instanceOf: TypeError });
 });
 
+test.serial("Statement.iterate() stays done after exhaustion", async (t) => {
+  const db = t.context.db;
+  const iter = db.prepare("SELECT id FROM users ORDER BY id").iterate();
+  t.deepEqual(iter.next().value, { id: 1 });
+  t.deepEqual(iter.next().value, { id: 2 });
+  t.is(iter.next().done, true);
+  // Reading again must not restart the query or leave the statement active.
+  t.is(iter.next().done, true);
+});
+
 const connect = async (path_opt, options = {}) => {
   const path = path_opt ?? "hello.db";
   const provider = process.env.PROVIDER;

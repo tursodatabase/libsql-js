@@ -758,6 +758,131 @@ test.serial("Per-query timeout option is accepted by Database.exec()", async (t)
   db.close();
 });
 
+// Build a statement that keeps the connection busy on a runtime thread for
+// ~600ms on the current CPU (calibrating once so emulated runners like QEMU
+// don't time out on a fixed iteration count).
+let longRunningSql;
+const getLongRunningSql = async (db) => {
+  if (longRunningSql) return longRunningSql;
+  const probeN = 100_000;
+  const start = performance.now();
+  await db.exec(`
+    WITH RECURSIVE numbers(value) AS (
+      SELECT 1
+      UNION ALL
+      SELECT value + 1 FROM numbers WHERE value < ${probeN}
+    )
+    SELECT sum(value) FROM numbers;
+  `);
+  const probeMs = Math.max(performance.now() - start, 1);
+  const targetN = Math.max(
+    10_000,
+    Math.min(10_000_000, Math.round((probeN * 600) / probeMs))
+  );
+  longRunningSql = `
+    WITH RECURSIVE numbers(value) AS (
+      SELECT 1
+      UNION ALL
+      SELECT value + 1 FROM numbers WHERE value < ${targetN}
+    )
+    SELECT sum(value) FROM numbers;
+  `;
+  return longRunningSql;
+};
+
+// Measures how long `call` blocks the JavaScript thread while another
+// statement holds the connection, without waiting for its promise.
+const measureBlockingWhileBusy = async (db, call) => {
+  const sql = await getLongRunningSql(db);
+  const busyStart = performance.now();
+  const busy = db.exec(sql);
+  // Give the runtime thread time to start stepping the long statement.
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const start = performance.now();
+  const pending = call();
+  const blockedMs = performance.now() - start;
+  await busy;
+  const busyMs = performance.now() - busyStart;
+  return { blockedMs, busyMs, result: await pending };
+};
+
+for (const [method, call] of [
+  ["run", (stmt) => stmt.run(1)],
+  ["get", (stmt) => stmt.get(1)],
+  ["all", (stmt) => stmt.all(1)],
+  ["iterate", async (stmt) => {
+    const rows = [];
+    for await (const row of await stmt.iterate(1)) {
+      rows.push(row);
+    }
+    return rows;
+  }],
+]) {
+  test.serial(`Statement.${method}() does not block the event loop while the connection is busy`, async (t) => {
+    const [db] = await connect(":memory:");
+    await db.exec("CREATE TABLE t(x INTEGER)");
+    await db.exec("INSERT INTO t VALUES (1)");
+    const stmt = await db.prepare(
+      method === "run" ? "UPDATE t SET x = ? WHERE x = 1" : "SELECT x FROM t WHERE x = ?"
+    );
+    // Run once so that the next call has a statement to reset.
+    await call(stmt);
+
+    const { blockedMs, busyMs, result } = await measureBlockingWhileBusy(db, () => call(stmt));
+    // Guard against a long-running statement that finishes too quickly to matter.
+    t.true(busyMs > 200, `long-running statement took only ${busyMs}ms`);
+    t.true(blockedMs < 50, `Statement.${method}() blocked for ${blockedMs}ms`);
+    if (method === "run") {
+      t.is(result.changes, 1);
+    } else if (method === "get") {
+      t.deepEqual(result, { x: 1 });
+    } else {
+      t.deepEqual(result, [{ x: 1 }]);
+    }
+    db.close();
+  });
+}
+
+test.serial("Reused statement binds new parameters after reset", async (t) => {
+  const [db] = await connect(":memory:");
+  await db.exec("CREATE TABLE t(x INTEGER)");
+  const insert = await db.prepare("INSERT INTO t VALUES (?)");
+  const select = await db.prepare("SELECT x FROM t WHERE x = ?");
+  for (let i = 0; i < 3; i++) {
+    t.is((await insert.run(i)).changes, 1);
+    t.deepEqual(await select.get(i), { x: i });
+    t.deepEqual(await select.all(i), [{ x: i }]);
+  }
+  t.deepEqual(await select.all(3), []);
+  t.is(await select.get(3), undefined);
+  db.close();
+});
+
+for (const [method, call] of [
+  ["run", (stmt) => stmt.run(1, { queryTimeout: 50 })],
+  ["all", (stmt) => stmt.all(1, { queryTimeout: 50 })],
+]) {
+  test.serial(`Statement.${method}() queryTimeout counts waiting for the connection mutex`, async (t) => {
+    const [db, errorType] = await connect(":memory:");
+    await db.exec("CREATE TABLE t(x INTEGER)");
+    await db.exec("INSERT INTO t VALUES (1)");
+    const stmt = await db.prepare(
+      method === "run" ? "UPDATE t SET x = ? WHERE x = 1" : "SELECT x FROM t WHERE x = ?"
+    );
+    await (method === "run" ? stmt.run(1) : stmt.all(1));
+
+    const busy = db.exec(await getLongRunningSql(db));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const pending = call(stmt);
+    await t.throwsAsync(() => pending, {
+      instanceOf: errorType,
+      code: "SQLITE_INTERRUPT",
+    });
+    await busy;
+    db.close();
+  });
+}
+
 test.serial("Concurrent writes over same connection", async (t) => {
   const db = t.context.db;
   await db.exec(`
