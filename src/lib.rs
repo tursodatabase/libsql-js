@@ -1058,13 +1058,16 @@ impl Statement {
         query_options: Option<QueryOptions>,
     ) -> Result<napi::JsObject> {
         let StatementHandle { conn, stmt } = self.handle()?;
-        stmt.reset();
         let params = map_params(&stmt, params)?;
-        let total_changes_before = conn.total_changes();
         let start = std::time::Instant::now();
         let query_timeout = self.resolve_query_timeout(query_options);
 
         let future = async move {
+            // Reset and read the change counter off the JavaScript thread: both
+            // take the connection mutex, which a long-running statement on
+            // another runtime thread can hold for its whole duration.
+            stmt.reset();
+            let total_changes_before = conn.total_changes();
             let _timeout_guard = register_timeout(&stmt, query_timeout);
             stmt.run(params).await.map_err(Error::from)?;
             let changes = if conn.total_changes() == total_changes_before {
@@ -1112,51 +1115,59 @@ impl Statement {
             None
         };
 
-        let stmt_fut = stmt.clone();
+        let column_count = column_names.len();
         let query_timeout = self.resolve_query_timeout(query_options);
         let future = async move {
-            let result: std::result::Result<(Option<libsql::Row>, Option<f64>), Error> = {
-                let _timeout_guard = register_timeout(&stmt_fut, query_timeout);
+            let result: Result<(Option<Vec<libsql::Value>>, Option<f64>)> = {
+                let _timeout_guard = register_timeout(&stmt, query_timeout);
                 async {
-                    let mut rows = stmt_fut.query(params).await.map_err(Error::from)?;
+                    let mut rows = stmt.query(params).await.map_err(Error::from)?;
                     let row = rows.next().await.map_err(Error::from)?;
                     let duration: Option<f64> = start.map(|start| start.elapsed().as_secs_f64());
-                    Ok((row, duration))
+                    // Copy the values out so that the statement can be reset
+                    // here rather than on the JavaScript thread, where waiting
+                    // for the connection mutex would block the event loop.
+                    let values = row
+                        .map(|row| row_values(&row, column_count, pluck))
+                        .transpose()?;
+                    Ok((values, duration))
                 }
                 .await
             };
-            if result.is_err() {
-                stmt_fut.reset();
-            }
-            result.map_err(napi::Error::from)
+            stmt.reset();
+            result
         };
 
-        env.execute_tokio_future(future, move |&mut env, (row, duration)| {
-            let result =
-                Self::get_internal(&env, &row, &column_names, safe_ints, raw, pluck, duration);
-            stmt.reset();
-            Ok(result)
+        env.execute_tokio_future(future, move |&mut env, (values, duration)| {
+            Ok(Self::get_internal(
+                &env,
+                values.as_deref(),
+                &column_names,
+                safe_ints,
+                raw,
+                pluck,
+                duration,
+            ))
         })
     }
 
     fn get_internal(
         env: &Env,
-        row: &Option<libsql::Row>,
+        values: Option<&[libsql::Value]>,
         column_names: &[std::ffi::CString],
         safe_ints: bool,
         raw: bool,
         pluck: bool,
         duration: Option<f64>,
     ) -> Result<napi::JsUnknown> {
-        match row {
-            Some(row) => {
-                let values = row_values(row, column_names.len(), pluck)?;
+        match values {
+            Some(values) => {
                 if raw {
-                    let js_array = map_row_raw(&env, &values, safe_ints, pluck)?;
+                    let js_array = map_row_raw(&env, values, safe_ints, pluck)?;
                     Ok(js_array.into_unknown())
                 } else {
                     let mut js_object =
-                        map_row_object(&env, &column_names, &values, safe_ints, pluck)?
+                        map_row_object(&env, &column_names, values, safe_ints, pluck)?
                             .coerce_to_object()?;
                     if let Some(duration) = duration {
                         let mut metadata = env.create_object()?;
@@ -1191,13 +1202,14 @@ impl Statement {
         let raw = self.mode.raw.load(Ordering::SeqCst);
         let pluck = self.mode.pluck.load(Ordering::SeqCst);
         let stmt = self.handle()?.stmt;
-        stmt.reset();
         let params = map_params(&stmt, params)?;
         let stmt_for_query = stmt.clone();
         let stmt_for_iter = stmt;
         let resources = self.resources.clone();
         let query_timeout = self.resolve_query_timeout(query_options);
         let future = async move {
+            // Reset off the JavaScript thread; see `run()`.
+            stmt_for_query.reset();
             let timeout_guard = register_timeout(&stmt_for_query, query_timeout);
             let rows = stmt_for_query.query(params).await.map_err(Error::from)?;
             Ok::<_, napi::Error>((rows, timeout_guard))
@@ -1347,15 +1359,20 @@ pub fn statement_get_sync(
     };
     match result {
         Ok((row, duration)) => {
-            let mapped = Statement::get_internal(
-                &env,
-                &row,
-                &stmt.column_names,
-                safe_ints,
-                raw,
-                pluck,
-                duration,
-            );
+            let mapped = row
+                .map(|row| row_values(&row, stmt.column_names.len(), pluck))
+                .transpose()
+                .and_then(|values| {
+                    Statement::get_internal(
+                        &env,
+                        values.as_deref(),
+                        &stmt.column_names,
+                        safe_ints,
+                        raw,
+                        pluck,
+                        duration,
+                    )
+                });
             inner_stmt.reset();
             mapped
         }
@@ -1599,8 +1616,11 @@ struct RowsIteratorState {
 }
 
 impl RowsIteratorState {
+    /// Resets the statement once. Later calls, such as `close()` from the
+    /// JavaScript thread after the rows were exhausted on the runtime, then do
+    /// not wait for the connection mutex.
     fn release_operation_resources(&self) {
-        if let Some(stmt) = &*self.stmt.lock().unwrap() {
+        if let Some(stmt) = self.stmt.lock().unwrap().take() {
             stmt.reset();
         }
         self.timeout_guard.lock().unwrap().take();
