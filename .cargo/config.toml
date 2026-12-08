@@ -1,5 +1,5 @@
-# No Cargo.lock is committed, so every build resolves dependencies anew.
-# Pick versions that support the toolchain in rust-toolchain.toml instead
+# When Cargo.lock is created or updated (`cargo update`, new dependencies),
+# pick versions that support the toolchain in rust-toolchain.toml instead
 # of the newest ones, which can need a newer Rust.
 [resolver]
 incompatible-rust-versions = "fallback"
