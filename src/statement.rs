@@ -88,8 +88,10 @@ impl Statement {
 
         let initial = Instant::now();
 
-        rt.block_on(fut)
-            .or_else(|err| throw_libsql_error(&mut cx, err))?;
+        let result = rt.block_on(fut);
+        // Both SQLITE_BUSY and a returned row can leave the statement in progress.
+        raw_stmt.reset();
+        result.or_else(|err| throw_libsql_error(&mut cx, err))?;
 
         let duration = Instant::now() - initial;
 

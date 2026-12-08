@@ -51,6 +51,43 @@ test.serial("Statement.run() returning rows", async (t) => {
   t.is(info.changes, 0);
 });
 
+test.serial("Statement.run() releases a busy write before the next commit", async (t) => {
+  const path = genDatabaseFilename();
+  const [holder] = await connect(path);
+  const [db] = await connect(path, { timeout: 0 });
+  t.teardown(() => {
+    db.close();
+    holder.close();
+    fs.rmSync(path);
+  });
+  holder.exec("CREATE TABLE counter (value INTEGER); INSERT INTO counter VALUES (0)");
+  const sql = "UPDATE counter SET value = value + ?";
+  const busy = db.prepare(sql);
+
+  holder.exec("BEGIN IMMEDIATE");
+  try {
+    t.throws(() => busy.run(1), { code: "SQLITE_BUSY" });
+  } finally {
+    holder.exec("ROLLBACK");
+  }
+
+  db.exec("BEGIN IMMEDIATE");
+  db.prepare(sql).run(1);
+  db.exec("COMMIT");
+  t.is(holder.prepare("SELECT value FROM counter").get().value, 1);
+  // Keep the failed statement alive until after COMMIT.
+  t.is(busy.run(1).changes, 1);
+});
+
+test.serial("Statement.run() reports changes for INSERT with RETURNING", async (t) => {
+  const [db] = await connect(":memory:");
+  t.teardown(() => db.close());
+  db.exec("CREATE TABLE items (value INTEGER)");
+  const insert = db.prepare("INSERT INTO items VALUES (?) RETURNING value");
+
+  t.is(insert.run(1).changes, 1);
+});
+
 test.serial("Statement.run() [positional]", async (t) => {
   const db = t.context.db;
 
