@@ -1,3 +1,9 @@
+# No Cargo.lock is committed, so every build resolves dependencies anew.
+# Pick versions that support the toolchain in rust-toolchain.toml instead
+# of the newest ones, which can need a newer Rust.
+[resolver]
+incompatible-rust-versions = "fallback"
+
 [target.x86_64-apple-darwin]
 rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]
 
