@@ -53,9 +53,12 @@ jobs:
               apt-get install -yq clang gcc-aarch64-linux-gnu g++-aarch64-linux-gnu lld &&
               ls -l /usr/bin &&
               rustup target add aarch64-unknown-linux-gnu &&
-              # Match Clang's GCC runtime to the image's bundled sysroot.
+              # Match Clang's GCC runtime to the image's bundled sysroot. aws-lc-sys
+              # would otherwise take the image's TARGET_CC, an old gcc that rejects
+              # --gcc-toolchain.
               CFLAGS_aarch64_unknown_linux_gnu="${CFLAGS_aarch64_unknown_linux_gnu:-} --gcc-toolchain=/usr/aarch64-unknown-linux-gnu" \
               CXXFLAGS_aarch64_unknown_linux_gnu="${CXXFLAGS_aarch64_unknown_linux_gnu:-} --gcc-toolchain=/usr/aarch64-unknown-linux-gnu" \
+              AWS_LC_SYS_TARGET_CC=clang \
               CC=x86_64-linux-gnu-gcc CMAKE_C_COMPILER=clang CMAKE_CXX_COMPILER=clang++ RUSTC_LINKER=aarch64-linux-gnu-gcc yarn build --target aarch64-unknown-linux-gnu
           - host: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
@@ -169,7 +172,7 @@ jobs:
       - name: Test bindings
         # Skip test:sqlite (better-sqlite3 compat) — better-sqlite3
         # segfaults on exit with Node 22 on Windows (upstream issue).
-        run: cd integration-tests && npm i && npm run test:libsql && npm run test:async && npm run test:extensions && npm run test:concurrency
+        run: cd integration-tests && npm i && npm run test:libsql && npm run test:async && npm run test:extensions && npm run test:concurrency && npm run test:tls
   test-linux-x64-gnu-binding:
     name: Test bindings on Linux-x64-gnu - node@${{ matrix.node }}
     needs:
