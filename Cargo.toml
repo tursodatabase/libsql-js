@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 glob-match = "0.2"
-libsql = { git = "https://github.com/tursodatabase/libsql", rev = "266483c6caf3bb62707f96f939fff3a69d710abd", features = ["encryption"] }
+libsql = { version = "0.10.0", features = ["encryption"] }
 napi = { version = "2", default-features = false, features = ["napi6", "tokio_rt", "async"] }
 napi-derive = "2"
 once_cell = "1.18.0"
@@ -32,3 +32,10 @@ napi-build = "2.0.1"
 
 [profile.release]
 lto = true
+
+# Post-quantum TLS (tursodatabase/libsql#2353) is merged but not yet
+# released. Once a libsql release includes it, raise the libsql
+# requirement above to that version and delete this section; plain
+# 0.10.0 lacks it.
+[patch.crates-io]
+libsql = { git = "https://github.com/tursodatabase/libsql", rev = "bb96e508ea6b84c95ae645a7a7ef0fd677631ad4" }
