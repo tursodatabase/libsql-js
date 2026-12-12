@@ -296,6 +296,22 @@ test.serial("Statement.all() [pluck]", async (t) => {
   t.deepEqual(await stmt.pluck().all(undefined, { batchSize: 250 }), expected);
 });
 
+test.serial("Statement.get() [pluck]", async (t) => {
+  const db = t.context.db;
+
+  t.is(await (await db.prepare("SELECT id FROM users ORDER BY id")).pluck().get(), 1);
+  t.is(await (await db.prepare("SELECT name FROM users ORDER BY id")).pluck().get(), "Alice");
+  t.is(await (await db.prepare("SELECT NULL AS x")).pluck().get(), null);
+  t.is(await (await db.prepare("SELECT id FROM users WHERE id = -1")).pluck().get(), undefined);
+});
+
+test.serial("Statement.get() preserves timing on plucked BLOBs", async (t) => {
+  const stmt = await t.context.db.prepare("SELECT x'01' AS data");
+  const value = await stmt.pluck().timing().get();
+  t.true(Buffer.isBuffer(value));
+  t.is(typeof value._metadata.duration, "number");
+});
+
 test.serial("Statement.all() [default safe integers]", async (t) => {
   const db = t.context.db;
   db.defaultSafeIntegers();
