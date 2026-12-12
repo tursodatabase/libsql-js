@@ -1155,9 +1155,12 @@ impl Statement {
                     let js_array = map_row_raw(&env, &values, safe_ints, pluck)?;
                     Ok(js_array.into_unknown())
                 } else {
-                    let mut js_object =
-                        map_row_object(&env, &column_names, &values, safe_ints, pluck)?
-                            .coerce_to_object()?;
+                    let js_value = map_row_object(&env, &column_names, &values, safe_ints, pluck)?;
+                    if pluck && js_value.get_type()? != ValueType::Object {
+                        return Ok(js_value);
+                    }
+
+                    let mut js_object = js_value.coerce_to_object()?;
                     if let Some(duration) = duration {
                         let mut metadata = env.create_object()?;
                         let js_duration = env.create_double(duration)?;
