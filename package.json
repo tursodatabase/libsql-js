@@ -62,9 +62,9 @@
   },
   "scripts": {
     "artifacts": "napi artifacts",
-    "build": "npm exec tsc && napi build --platform --release",
+    "build": "tsc && napi build --platform --release",
     "build:debug": "napi build --platform",
-    "prepublishOnly": "npm exec tsc && napi prepublish -t npm",
+    "prepublishOnly": "tsc && napi prepublish -t npm",
     "test": "cd integration-tests && npm i && npm run test",
     "universal": "napi universal",
     "version": "napi version"
