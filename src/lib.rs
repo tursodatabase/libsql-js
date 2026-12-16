@@ -1095,8 +1095,9 @@ impl Statement {
             // runtime thread can hold for its whole duration.
             stmt.reset();
             let _timeout_guard = register_timeout_until(&stmt, timeout_deadline)?;
-            // Read total_changes() here so the before and after reads stay
-            // together, after any statement that held the mutex finishes.
+            // Read total_changes() after the reset has waited for the mutex.
+            // The reads are not atomic with the step: a write by another
+            // statement on this connection in between still changes `changes`.
             let total_changes_before = conn.total_changes();
             stmt.run(params).await.map_err(Error::from)?;
             let changes = if conn.total_changes() == total_changes_before {
