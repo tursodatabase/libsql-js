@@ -3,7 +3,7 @@
   "type": "module",
   "private": true,
   "scripts": {
-    "test:sqlite": "cross-env PROVIDER=sqlite ava tests/sync.test.js",
+    "test:sqlite": "cross-env PROVIDER=sqlite ava --no-worker-threads tests/sync.test.js",
     "test:libsql": "cross-env LIBSQL_JS_DEV=1 PROVIDER=libsql ava tests/sync.test.js",
     "test:async": "cross-env LIBSQL_JS_DEV=1 ava tests/async.test.js",
     "test:extensions": "cross-env LIBSQL_JS_DEV=1 ava tests/extensions.test.js",
