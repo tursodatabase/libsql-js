@@ -10,7 +10,7 @@
   "license": "MIT",
   "dependencies": {
     "@xenova/transformers": "^2.17.1",
-    "csv-parse": "^5.5.5",
+    "csv-parse": "^7.0.2",
     "libsql": "../../"
   }
 }
