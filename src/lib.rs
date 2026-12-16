@@ -1478,8 +1478,8 @@ pub fn statement_iterate_sync(
     let inner_stmt = stmt.handle()?.stmt;
     let iter_stmt = inner_stmt.clone();
     let (rows, column_names, timeout_guard) = rt.block_on(async move {
-        let timeout_guard = register_timeout(&inner_stmt, query_timeout);
         inner_stmt.reset();
+        let timeout_guard = register_timeout(&inner_stmt, query_timeout);
         let params = map_params(&inner_stmt, params)?;
         let rows = inner_stmt.query(params).await.map_err(Error::from)?;
         let mut column_names = Vec::new();
