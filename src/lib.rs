@@ -1087,8 +1087,7 @@ impl Statement {
         let StatementHandle { conn, stmt } = self.handle()?;
         let params = map_params(&stmt, params)?;
         let start = std::time::Instant::now();
-        let query_timeout = self.resolve_query_timeout(query_options);
-        let timeout_deadline = query_timeout.and_then(|t| start.checked_add(t));
+        let timeout_deadline = self.resolve_query_deadline(query_options);
 
         let future = async move {
             // Reset off the JavaScript thread: sqlite3_reset() takes the
@@ -1146,24 +1145,26 @@ impl Statement {
         };
 
         let column_count = column_names.len();
-        let query_timeout = self.resolve_query_timeout(query_options);
+        let timeout_deadline = self.resolve_query_deadline(query_options);
         let future = async move {
-            let result: Result<(Option<Vec<libsql::Value>>, Option<f64>)> = {
-                let _timeout_guard = register_timeout(&stmt, query_timeout);
-                async {
-                    let mut rows = stmt.query(params).await.map_err(Error::from)?;
-                    let row = rows.next().await.map_err(Error::from)?;
-                    let duration: Option<f64> = start.map(|start| start.elapsed().as_secs_f64());
-                    // Copy the values out so that the statement can be reset
-                    // here rather than on the JavaScript thread, where waiting
-                    // for the connection mutex would block the event loop.
-                    let values = row
-                        .map(|row| row_values(&row, column_count, pluck))
-                        .transpose()?;
-                    Ok((values, duration))
-                }
-                .await
-            };
+            // Reset first, as `run()` does. The reset also clears an interrupt
+            // that reached the idle statement, such as a timeout that fired
+            // just after the previous query finished.
+            stmt.reset();
+            let result: Result<(Option<Vec<libsql::Value>>, Option<f64>)> = async {
+                let _timeout_guard = register_timeout_until(&stmt, timeout_deadline)?;
+                let mut rows = stmt.query(params).await.map_err(Error::from)?;
+                let row = rows.next().await.map_err(Error::from)?;
+                let duration: Option<f64> = start.map(|start| start.elapsed().as_secs_f64());
+                // Copy the values out so that the statement can be reset
+                // here rather than on the JavaScript thread, where waiting
+                // for the connection mutex would block the event loop.
+                let values = row
+                    .map(|row| row_values(&row, column_count, pluck))
+                    .transpose()?;
+                Ok((values, duration))
+            }
+            .await;
             stmt.reset();
             result
         };
@@ -1236,8 +1237,7 @@ impl Statement {
         let stmt_for_query = stmt.clone();
         let stmt_for_iter = stmt;
         let resources = self.resources.clone();
-        let query_timeout = self.resolve_query_timeout(query_options);
-        let timeout_deadline = query_timeout.and_then(|t| std::time::Instant::now().checked_add(t));
+        let timeout_deadline = self.resolve_query_deadline(query_options);
         let future = async move {
             // Reset off the JavaScript thread; see `run()`.
             stmt_for_query.reset();
@@ -1354,6 +1354,16 @@ impl Statement {
             None => self.query_timeout,
         }
     }
+
+    /// The time by which the query must finish. It is taken when the call
+    /// starts, so that time spent waiting for the connection counts.
+    fn resolve_query_deadline(
+        &self,
+        query_options: Option<QueryOptions>,
+    ) -> Option<std::time::Instant> {
+        let timeout = self.resolve_query_timeout(query_options)?;
+        std::time::Instant::now().checked_add(timeout)
+    }
 }
 
 /// Gets first row from statement in blocking mode.
@@ -1380,6 +1390,8 @@ pub fn statement_get_sync(
     let inner_stmt = stmt.handle()?.stmt;
     let result: Result<(Option<libsql::Row>, Option<f64>)> = {
         rt.block_on(async {
+            // Reset first, as `statement_run_sync()` does; see `Statement::get()`.
+            inner_stmt.reset();
             let _timeout_guard = register_timeout(&inner_stmt, query_timeout);
             let params = map_params(&inner_stmt, params)?;
             let mut rows = inner_stmt.query(params).await.map_err(Error::from)?;

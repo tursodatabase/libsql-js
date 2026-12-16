@@ -883,6 +883,27 @@ for (const [method, call] of [
   });
 }
 
+// A timeout that fires after a statement finished leaves the interrupt flag set
+// on the idle statement, as does interrupt() between calls. The next call must
+// still run, because it resets the statement before it steps.
+for (const [method, call, expected] of [
+  ["run", (stmt) => stmt.run(1), (result) => result.changes === 0],
+  ["get", (stmt) => stmt.get(1), (result) => result.x === 1],
+  ["all", (stmt) => stmt.all(1), (result) => result.length === 1],
+]) {
+  test.serial(`Statement.${method}() ignores an interrupt of the idle statement`, async (t) => {
+    const [db] = await connect(":memory:");
+    await db.exec("CREATE TABLE t(x INTEGER)");
+    await db.exec("INSERT INTO t VALUES (1)");
+    const stmt = await db.prepare(
+      method === "run" ? "UPDATE t SET x = ? WHERE x = 2" : "SELECT x FROM t WHERE x = ?"
+    );
+    stmt.interrupt();
+    t.true(expected(await call(stmt)));
+    db.close();
+  });
+}
+
 test.serial("Concurrent writes over same connection", async (t) => {
   const db = t.context.db;
   await db.exec(`
