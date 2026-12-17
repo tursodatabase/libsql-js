@@ -811,6 +811,16 @@ test.serial("Statement.iterate() stays done after exhaustion", async (t) => {
   t.is(iter.next().done, true);
 });
 
+test.serial("Statement.get() ignores an interrupt of the idle statement", async (t) => {
+  if (t.context.provider !== "libsql") {
+    t.pass("interrupt() is a libSQL extension");
+    return;
+  }
+  const stmt = t.context.db.prepare("SELECT id FROM users WHERE id = ?");
+  stmt.interrupt();
+  t.deepEqual(stmt.get(1), { id: 1 });
+});
+
 const connect = async (path_opt, options = {}) => {
   const path = path_opt ?? "hello.db";
   const provider = process.env.PROVIDER;

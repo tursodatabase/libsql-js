@@ -1087,8 +1087,7 @@ impl Statement {
         let StatementHandle { conn, stmt } = self.handle()?;
         let params = map_params(&stmt, params)?;
         let start = std::time::Instant::now();
-        let query_timeout = self.resolve_query_timeout(query_options);
-        let timeout_deadline = query_timeout.and_then(|t| start.checked_add(t));
+        let timeout_deadline = self.resolve_query_deadline(query_options);
 
         let future = async move {
             // Reset off the JavaScript thread: sqlite3_reset() takes the
@@ -1096,8 +1095,9 @@ impl Statement {
             // runtime thread can hold for its whole duration.
             stmt.reset();
             let _timeout_guard = register_timeout_until(&stmt, timeout_deadline)?;
-            // Read total_changes() here so the before and after reads stay
-            // together, after any statement that held the mutex finishes.
+            // Read total_changes() after the reset has waited for the mutex.
+            // The reads are not atomic with the step: a write by another
+            // statement on this connection in between still changes `changes`.
             let total_changes_before = conn.total_changes();
             stmt.run(params).await.map_err(Error::from)?;
             let changes = if conn.total_changes() == total_changes_before {
@@ -1146,24 +1146,26 @@ impl Statement {
         };
 
         let column_count = column_names.len();
-        let query_timeout = self.resolve_query_timeout(query_options);
+        let timeout_deadline = self.resolve_query_deadline(query_options);
         let future = async move {
-            let result: Result<(Option<Vec<libsql::Value>>, Option<f64>)> = {
-                let _timeout_guard = register_timeout(&stmt, query_timeout);
-                async {
-                    let mut rows = stmt.query(params).await.map_err(Error::from)?;
-                    let row = rows.next().await.map_err(Error::from)?;
-                    let duration: Option<f64> = start.map(|start| start.elapsed().as_secs_f64());
-                    // Copy the values out so that the statement can be reset
-                    // here rather than on the JavaScript thread, where waiting
-                    // for the connection mutex would block the event loop.
-                    let values = row
-                        .map(|row| row_values(&row, column_count, pluck))
-                        .transpose()?;
-                    Ok((values, duration))
-                }
-                .await
-            };
+            // Reset first, as `run()` does. The reset also clears an interrupt
+            // that reached the idle statement, such as a timeout that fired
+            // just after the previous query finished.
+            stmt.reset();
+            let result: Result<(Option<Vec<libsql::Value>>, Option<f64>)> = async {
+                let _timeout_guard = register_timeout_until(&stmt, timeout_deadline)?;
+                let mut rows = stmt.query(params).await.map_err(Error::from)?;
+                let row = rows.next().await.map_err(Error::from)?;
+                let duration: Option<f64> = start.map(|start| start.elapsed().as_secs_f64());
+                // Copy the values out so that the statement can be reset
+                // here rather than on the JavaScript thread, where waiting
+                // for the connection mutex would block the event loop.
+                let values = row
+                    .map(|row| row_values(&row, column_count, pluck))
+                    .transpose()?;
+                Ok((values, duration))
+            }
+            .await;
             stmt.reset();
             result
         };
@@ -1236,8 +1238,7 @@ impl Statement {
         let stmt_for_query = stmt.clone();
         let stmt_for_iter = stmt;
         let resources = self.resources.clone();
-        let query_timeout = self.resolve_query_timeout(query_options);
-        let timeout_deadline = query_timeout.and_then(|t| std::time::Instant::now().checked_add(t));
+        let timeout_deadline = self.resolve_query_deadline(query_options);
         let future = async move {
             // Reset off the JavaScript thread; see `run()`.
             stmt_for_query.reset();
@@ -1354,6 +1355,16 @@ impl Statement {
             None => self.query_timeout,
         }
     }
+
+    /// The time by which the query must finish. It is taken when the call
+    /// starts, so that time spent waiting for the connection counts.
+    fn resolve_query_deadline(
+        &self,
+        query_options: Option<QueryOptions>,
+    ) -> Option<std::time::Instant> {
+        let timeout = self.resolve_query_timeout(query_options)?;
+        std::time::Instant::now().checked_add(timeout)
+    }
 }
 
 /// Gets first row from statement in blocking mode.
@@ -1380,6 +1391,8 @@ pub fn statement_get_sync(
     let inner_stmt = stmt.handle()?.stmt;
     let result: Result<(Option<libsql::Row>, Option<f64>)> = {
         rt.block_on(async {
+            // Reset first, as `statement_run_sync()` does; see `Statement::get()`.
+            inner_stmt.reset();
             let _timeout_guard = register_timeout(&inner_stmt, query_timeout);
             let params = map_params(&inner_stmt, params)?;
             let mut rows = inner_stmt.query(params).await.map_err(Error::from)?;
@@ -1465,8 +1478,8 @@ pub fn statement_iterate_sync(
     let inner_stmt = stmt.handle()?.stmt;
     let iter_stmt = inner_stmt.clone();
     let (rows, column_names, timeout_guard) = rt.block_on(async move {
-        let timeout_guard = register_timeout(&inner_stmt, query_timeout);
         inner_stmt.reset();
+        let timeout_guard = register_timeout(&inner_stmt, query_timeout);
         let params = map_params(&inner_stmt, params)?;
         let rows = inner_stmt.query(params).await.map_err(Error::from)?;
         let mut column_names = Vec::new();
@@ -1642,28 +1655,32 @@ struct RowsIteratorState {
     timeout_guard: Mutex<Option<QueryTimeoutGuard>>,
     // Set when the database is closed while next() holds the rows.
     released: AtomicBool,
-    // Set once the iterator is closed or exhausted so later reads do not restart the query.
-    closed: AtomicBool,
+    // Set once the iterator is closed, exhausted or failed, so that later reads
+    // do not restart the query.
+    finished: AtomicBool,
 }
 
 impl RowsIteratorState {
-    /// Marks the iterator closed and resets the statement once. Later calls,
-    /// such as `close()` from the JavaScript thread after the rows were
-    /// exhausted on the runtime, then do not wait for the connection mutex.
-    fn release_operation_resources(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        if let Some(stmt) = self.stmt.lock().unwrap().take() {
+    /// Marks the iterator finished, stops its timeout and resets the statement
+    /// once. Later calls, such as `close()` from the JavaScript thread after
+    /// the rows were exhausted on the runtime, then do not wait for the
+    /// connection mutex. Call it only when no read is stepping the statement,
+    /// except from `release()`, because the database is closing anyway.
+    fn finish(&self) {
+        self.finished.store(true, Ordering::SeqCst);
+        // Stop the timeout before the reset. A timeout that fires after the
+        // reset would leave the idle statement interrupted.
+        self.timeout_guard.lock().unwrap().take();
+        let stmt = self.stmt.lock().unwrap().take();
+        if let Some(stmt) = stmt {
             stmt.reset();
         }
-        self.timeout_guard.lock().unwrap().take();
     }
-}
 
-impl RowsIteratorState {
-    /// Whether the iterator or its database was closed. Stepping the reset
-    /// statement afterwards would restart the query from the first row.
-    fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::SeqCst) || self.released.load(Ordering::SeqCst)
+    /// Whether the iterator finished or its database was closed. Stepping the
+    /// reset statement afterwards would restart the query from the first row.
+    fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::SeqCst) || self.released.load(Ordering::SeqCst)
     }
 
     /// Drops the rows if the database was closed while they were locked.
@@ -1680,8 +1697,7 @@ impl RowsIteratorState {
 impl ConnectionResource for RowsIteratorState {
     fn release(&self) {
         self.released.store(true, Ordering::SeqCst);
-        self.release_operation_resources();
-        self.stmt.lock().unwrap().take();
+        self.finish();
         // An in-flight next() drops the rows itself once it observes `released`.
         if let Ok(mut rows) = self.rows.try_lock() {
             rows.take();
@@ -1707,7 +1723,7 @@ impl RowsIterator {
             stmt: Mutex::new(Some(stmt)),
             timeout_guard: Mutex::new(timeout_guard),
             released: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
         });
         let weak_state: Weak<dyn ConnectionResource> = Arc::downgrade(&state) as _;
         resources.register(weak_state);
@@ -1730,7 +1746,7 @@ impl RowsIterator {
             match rows_slot.as_mut() {
                 // Stepping after close or exhaustion would restart the query
                 // and leave the statement un-reset.
-                Some(_) if self.state.is_closed() => Ok(None),
+                Some(_) if self.state.is_finished() => Ok(None),
                 Some(rows) => rows.next().await,
                 None => return Err(database_not_open_error()),
             }
@@ -1739,7 +1755,7 @@ impl RowsIterator {
         let row = match result {
             Ok(row) => row,
             Err(err) => {
-                self.state.release_operation_resources();
+                self.state.finish();
                 return Err(Error::from(err).into());
             }
         };
@@ -1747,11 +1763,13 @@ impl RowsIterator {
         // would keep the connection open for as long as the record is alive.
         let values = match row {
             Some(row) => Some(row_values(&row, self.column_names.len(), self.pluck)?),
-            None => {
-                self.state.release_operation_resources();
-                None
-            }
+            None => None,
         };
+        // close() leaves the reset to a read in progress, because it cannot
+        // know whether that read has already passed its check above.
+        if values.is_none() || self.state.is_finished() {
+            self.state.finish();
+        }
         Ok(Record {
             values,
             column_names: self.column_names.clone(),
@@ -1769,7 +1787,7 @@ impl RowsIterator {
             || !(1.0..=MAX_ROW_BATCH_SIZE as f64).contains(&max_rows)
         {
             // A rejected next() does not trigger return() in `for await`.
-            self.state.release_operation_resources();
+            self.state.finish();
             return Err(napi::Error::from_reason(format!(
                 "maxRows must be an integer between 1 and {MAX_ROW_BATCH_SIZE}"
             )));
@@ -1794,7 +1812,7 @@ impl RowsIterator {
                 let mut records = Vec::with_capacity(max_rows);
                 for _ in 0..max_rows {
                     // Stepping after close() would restart the query from the first row.
-                    if state.is_closed() {
+                    if state.is_finished() {
                         break;
                     }
                     let Some(row) = rows.next().await.map_err(Error::from)? else {
@@ -1811,12 +1829,12 @@ impl RowsIterator {
             }
             .await;
             state.drop_rows_if_released();
-            if state.is_closed()
+            if state.is_finished()
                 || result
                     .as_ref()
                     .map_or(true, |records| records.len() < max_rows)
             {
-                state.release_operation_resources();
+                state.finish();
             }
             result
         };
@@ -1838,8 +1856,14 @@ impl RowsIterator {
 
     #[napi]
     pub fn close(&self) {
-        self.state.closed.store(true, Ordering::SeqCst);
-        self.state.release_operation_resources();
+        self.state.finished.store(true, Ordering::SeqCst);
+        // A read that holds the rows may have passed its check before the store
+        // above, so it steps once more and then finishes. Resetting the statement
+        // here first would make that step restart the query and leave the
+        // statement active.
+        if let Ok(_rows) = self.state.rows.try_lock() {
+            self.state.finish();
+        }
     }
 }
 
@@ -2106,4 +2130,82 @@ fn ensure_logger() {
             )
             .try_init();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `close()` races a `next()` that waits for the connection mutex while
+    /// another statement runs on the same connection. In whichever order the
+    /// two take the mutex, the iterator's statement must end up reset, so that
+    /// it does not keep a read transaction open. The order is up to the OS, so
+    /// the test repeats the race; without the fix it failed within the first
+    /// 100 attempts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ntest::timeout(120000)]
+    async fn close_during_waiting_next_leaves_statement_reset() {
+        for attempt in 0..150 {
+            let path = std::env::temp_dir().join(format!(
+                "libsql-js-close-race-{}-{attempt}.db",
+                std::process::id()
+            ));
+            let db = libsql::Builder::new_local(&path).build().await.unwrap();
+            let conn = Arc::new(db.connect().unwrap());
+            conn.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1), (2), (3);")
+                .await
+                .unwrap();
+
+            let stmt = Arc::new(conn.prepare("SELECT x FROM t").await.unwrap());
+            let rows = stmt.query(()).await.unwrap();
+            let resources = OpenResources::default();
+            let iter = Arc::new(RowsIterator::new(
+                rows,
+                stmt.clone(),
+                vec![std::ffi::CString::new("x").unwrap()],
+                false,
+                false,
+                false,
+                None,
+                &resources,
+            ));
+            // The first row was stepped by query(); the next read steps again.
+            assert!(iter.next().await.unwrap().values.is_some());
+
+            let busy = tokio::spawn({
+                let conn = conn.clone();
+                async move {
+                    conn.execute_batch(
+                        "WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 300000)
+                         SELECT sum(v) FROM n",
+                    )
+                    .await
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let reader = tokio::spawn({
+                let iter = iter.clone();
+                async move { iter.next().await.map(|record| record.values.is_some()) }
+            });
+            tokio::task::yield_now().await;
+            let closer = tokio::task::spawn_blocking({
+                let iter = iter.clone();
+                move || iter.close()
+            });
+            busy.await.unwrap().unwrap();
+            reader.await.unwrap().unwrap();
+            closer.await.unwrap();
+
+            // An active statement holds a shared lock, so the write would fail
+            // with SQLITE_BUSY.
+            let writer = db.connect().unwrap();
+            let write = writer.execute("INSERT INTO t VALUES (4)", ()).await;
+            drop((writer, iter, stmt, conn, db));
+            let _ = std::fs::remove_file(&path);
+            assert!(
+                write.is_ok(),
+                "attempt {attempt}: statement left active after close(): {write:?}"
+            );
+        }
+    }
 }

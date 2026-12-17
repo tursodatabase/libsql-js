@@ -790,24 +790,35 @@ const getLongRunningSql = async (db) => {
   return longRunningSql;
 };
 
+// Starts the long-running statement and gives a runtime thread time to start
+// stepping it. `isRunning()` tells whether it still holds the connection.
+const startLongRunningStatement = async (db) => {
+  const sql = await getLongRunningSql(db);
+  let running = true;
+  const busy = db.exec(sql).finally(() => {
+    running = false;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  return { busy, isRunning: () => running };
+};
+
 // Measures how long `call` blocks the JavaScript thread while another
 // statement holds the connection, without waiting for its promise.
 const measureBlockingWhileBusy = async (db, call) => {
-  const sql = await getLongRunningSql(db);
-  const busyStart = performance.now();
-  const busy = db.exec(sql);
-  // Give the runtime thread time to start stepping the long statement.
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  const { busy, isRunning } = await startLongRunningStatement(db);
+  const runningAtCall = isRunning();
   const start = performance.now();
   const pending = call();
   const blockedMs = performance.now() - start;
   await busy;
-  const busyMs = performance.now() - busyStart;
-  return { blockedMs, busyMs, result: await pending };
+  const remainingMs = performance.now() - start;
+  return { blockedMs, remainingMs, runningAtCall, result: await pending };
 };
 
 for (const [method, call] of [
   ["run", (stmt) => stmt.run(1)],
+  // get() never reset on the JavaScript thread before it returned, so this
+  // case guards against a regression rather than reproducing the bug.
   ["get", (stmt) => stmt.get(1)],
   ["all", (stmt) => stmt.all(1)],
   ["iterate", async (stmt) => {
@@ -828,10 +839,14 @@ for (const [method, call] of [
     // Run once so that the next call has a statement to reset.
     await call(stmt);
 
-    const { blockedMs, busyMs, result } = await measureBlockingWhileBusy(db, () => call(stmt));
-    // Guard against a long-running statement that finishes too quickly to matter.
-    t.true(busyMs > 200, `long-running statement took only ${busyMs}ms`);
-    t.true(blockedMs < 50, `Statement.${method}() blocked for ${blockedMs}ms`);
+    const { blockedMs, remainingMs, runningAtCall, result } =
+      await measureBlockingWhileBusy(db, () => call(stmt));
+    t.true(runningAtCall, "the long-running statement finished before the call");
+    // A blocking call waits until the long-running statement finishes, so it
+    // takes about `remainingMs`. Compare with that rather than a fixed bound,
+    // which a slow or emulated runner could exceed.
+    t.true(remainingMs > 200, `long-running statement ran only ${remainingMs}ms after the call`);
+    t.true(blockedMs < remainingMs / 4, `Statement.${method}() blocked for ${blockedMs}ms`);
     if (method === "run") {
       t.is(result.changes, 1);
     } else if (method === "get") {
@@ -859,8 +874,10 @@ test.serial("Reused statement binds new parameters after reset", async (t) => {
 });
 
 for (const [method, call] of [
-  ["run", (stmt) => stmt.run(1, { queryTimeout: 50 })],
-  ["all", (stmt) => stmt.all(1, { queryTimeout: 50 })],
+  ["run", (stmt, options) => stmt.run(1, options)],
+  ["get", (stmt, options) => stmt.get(1, options)],
+  ["all", (stmt, options) => stmt.all(1, options)],
+  ["iterate", (stmt, options) => stmt.iterate(1, options)],
 ]) {
   test.serial(`Statement.${method}() queryTimeout counts waiting for the connection mutex`, async (t) => {
     const [db, errorType] = await connect(":memory:");
@@ -869,16 +886,37 @@ for (const [method, call] of [
     const stmt = await db.prepare(
       method === "run" ? "UPDATE t SET x = ? WHERE x = 1" : "SELECT x FROM t WHERE x = ?"
     );
-    await (method === "run" ? stmt.run(1) : stmt.all(1));
+    await call(stmt);
 
-    const busy = db.exec(await getLongRunningSql(db));
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    const pending = call(stmt);
+    const { busy, isRunning } = await startLongRunningStatement(db);
+    t.true(isRunning(), "the long-running statement finished before the call");
+    const pending = call(stmt, { queryTimeout: 50 });
     await t.throwsAsync(() => pending, {
       instanceOf: errorType,
       code: "SQLITE_INTERRUPT",
     });
     await busy;
+    db.close();
+  });
+}
+
+// A timeout that fires after a statement finished leaves the interrupt flag set
+// on the idle statement, as does interrupt() between calls. The next call must
+// still run, because it resets the statement before it steps.
+for (const [method, call, expected] of [
+  ["run", (stmt) => stmt.run(1), (result) => result.changes === 0],
+  ["get", (stmt) => stmt.get(1), (result) => result.x === 1],
+  ["all", (stmt) => stmt.all(1), (result) => result.length === 1],
+]) {
+  test.serial(`Statement.${method}() ignores an interrupt of the idle statement`, async (t) => {
+    const [db] = await connect(":memory:");
+    await db.exec("CREATE TABLE t(x INTEGER)");
+    await db.exec("INSERT INTO t VALUES (1)");
+    const stmt = await db.prepare(
+      method === "run" ? "UPDATE t SET x = ? WHERE x = 2" : "SELECT x FROM t WHERE x = ?"
+    );
+    stmt.interrupt();
+    t.true(expected(await call(stmt)));
     db.close();
   });
 }
